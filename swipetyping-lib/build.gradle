@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'io.cleverkeys.swipetyping'
+    compileSdk 35
+
+    defaultConfig {
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    aaptOptions {
+        // Do not compress ONNX model files so they can be memory-mapped
+        noCompress 'onnx'
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs = ['src/main/assets']
+        }
+    }
+}
+
+dependencies {
+    // ONNX Runtime for Android - core neural inference
+    api 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+
+    // Kotlin
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:2.0.0"
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
+
+    // JSON parsing for tokenizer config
+    implementation 'com.google.code.gson:gson:2.10.1'
+
+    // Android
+    implementation 'androidx.core:core-ktx:1.13.1'
+}
