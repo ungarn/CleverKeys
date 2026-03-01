@@ -45,86 +45,33 @@ class SwipePruner(private val dictionary: Map<String, Int>) {
     }
 
     /**
-     * Find candidate words based on the start and end points of a swipe gesture.
-     * This significantly reduces the search space for DTW/prediction algorithms.
+     * Find candidate words based on the start and end characters of a swipe gesture.
+     *
+     * @param swipePath Raw touch coordinates.
+     * @param touchedKeyChars Alphabetic characters of the keys touched during the gesture,
+     *   in order.  The first element is treated as the start key; the last as the end key.
      */
     fun pruneByExtremities(
         swipePath: List<PointF>,
-        touchedKeys: List<KeyboardData.Key>
+        touchedKeyChars: List<Char>
     ): List<String> {
-        if (swipePath.size < 2 || touchedKeys.isEmpty()) {
+        if (swipePath.size < 2 || touchedKeyChars.isEmpty()) {
             return dictionary.keys.toList()
         }
 
-        // Get start and end points
-        val startPoint = swipePath[0]
-        val endPoint = swipePath[swipePath.size - 1]
+        val startChar = touchedKeyChars.first().lowercaseChar()
+        val endChar = touchedKeyChars.last().lowercaseChar()
 
-        // Find the closest keys to start and end points
-        val startKeys = findClosestKeys(startPoint, touchedKeys, N_CLOSEST_KEYS)
-        val endKeys = findClosestKeys(endPoint, touchedKeys, N_CLOSEST_KEYS)
-
-        // Build candidate list from all combinations
         val candidates = mutableListOf<String>()
-        for (startKey in startKeys) {
-            for (endKey in endKeys) {
-                val extremityKey = "$startKey$endKey"
-                extremityMap[extremityKey]?.let { candidates.addAll(it) }
-            }
-        }
+        extremityMap["$startChar$endChar"]?.let { candidates.addAll(it) }
 
-        // If no candidates found with extremities, be less strict
+        // If no candidates found, also try nearest neighbours of the extremity chars
         if (candidates.isEmpty()) {
-            Log.d(TAG, "No candidates with extremities, falling back to touched keys")
-            // Fall back to using first and last touched keys
-            if (touchedKeys.isNotEmpty()) {
-                val firstKey = touchedKeys[0]
-                val lastKey = touchedKeys[touchedKeys.size - 1]
-
-                val firstKv = firstKey.keys.getOrNull(0)
-                val lastKv = lastKey.keys.getOrNull(0)
-                if (firstKv != null && lastKv != null) {
-                    val first = firstKv.getString().lowercase()[0]
-                    val last = lastKv.getString().lowercase()[0]
-                    val extremityKey = "$first$last"
-                    extremityMap[extremityKey]?.let { candidates.addAll(it) }
-                }
-            }
+            Log.d(TAG, "No candidates with extremities, falling back to full dictionary")
         }
 
         Log.d(TAG, "Pruned to ${candidates.size} candidates from ${dictionary.size}")
-
         return if (candidates.isEmpty()) dictionary.keys.toList() else candidates
-    }
-
-    /**
-     * Find the N closest keys to a given point
-     * Since we don't have key positions, use the touched keys list
-     */
-    private fun findClosestKeys(
-        point: PointF,
-        keys: List<KeyboardData.Key>,
-        n: Int
-    ): List<Char> {
-        val result = mutableListOf<Char>()
-
-        // Since we don't have key positions in KeyboardData.Key,
-        // we'll use the first and last touched keys as approximation
-        // This is a simplified approach - ideally we'd have access to key bounds
-
-        for (key in keys) {
-            val kv = key.keys.getOrNull(0)
-            if (kv == null || !isAlphabeticKey(kv)) continue
-
-            val keyChar = kv.getString().lowercase()[0]
-            if (!result.contains(keyChar)) {
-                result.add(keyChar)
-            }
-
-            if (result.size >= n) break
-        }
-
-        return result
     }
 
     /**
@@ -135,33 +82,6 @@ class SwipePruner(private val dictionary: Map<String, Int>) {
         val dy = y2 - y1
         return sqrt(dx * dx + dy * dy)
     }
-
-    /**
-     * Check if a key value represents an alphabetic character
-     */
-    private fun isAlphabeticKey(kv: KeyValue?): Boolean {
-        if (kv == null) return false
-
-        return when (kv.getKind()) {
-            KeyValue.Kind.Char -> {
-                val c = kv.getChar()
-                c in 'a'..'z' || c in 'A'..'Z'
-            }
-            KeyValue.Kind.String -> {
-                val s = kv.getString()
-                s.length == 1 && (s[0] in 'a'..'z' || s[0] in 'A'..'Z')
-            }
-            else -> false
-        }
-    }
-
-    /**
-     * Simple class to hold key-distance pairs
-     */
-    private data class KeyDistance(
-        val key: Char,
-        val distance: Float
-    )
 
     /**
      * Prune candidates by path length similarity.
