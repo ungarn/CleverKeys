@@ -6,20 +6,20 @@
  * Replaces the stub GestureConsumer with a real neural prediction implementation.
  *
  * Integration steps (summary):
- *   1. Add swipetyping-lib as a Gradle dependency (see docs/swipe-integration.md)
- *   2. This class is returned by GestureConsumer.newInstance() when library is present
- *   3. No other changes to LatinIME are required
+ *   1. Add swipetyping-lib as a Gradle dependency (see README.md)
+ *   2. Copy this file into HeliBoard at the same package path
+ *   3. Modify GestureConsumer.newInstance() to call NeuralGestureConsumer.create()
+ *   4. Wire getNeuralSuggestions() into LatinIME.onImeSuggestionsProcessed()
+ *   5. Call shutdownAll() from LatinIME.onDestroy()
  */
 
 package helium314.keyboard.latin.touchinputconsumer
 
+import android.content.Context
 import android.graphics.PointF
 import android.util.Log
 import helium314.keyboard.keyboard.Key
 import helium314.keyboard.keyboard.Keyboard
-import helium314.keyboard.latin.DictionaryFacilitator
-import helium314.keyboard.latin.SuggestedWords
-import helium314.keyboard.latin.SuggestedWords.SuggestedWordInfo
 import helium314.keyboard.latin.common.InputPointers
 import io.cleverkeys.swipetyping.KeyboardLayoutConfig
 import io.cleverkeys.swipetyping.SwipePath
@@ -27,6 +27,7 @@ import io.cleverkeys.swipetyping.SwipeTypingEngine
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -34,10 +35,11 @@ import java.util.concurrent.atomic.AtomicReference
  * the CleverKeys ONNX swipe-typing prediction engine.
  *
  * Lifecycle matches the GestureConsumer lifecycle in LatinIME:
- * - Created per-editor via [GestureConsumer.newInstance]
+ * - Created per-editor via [GestureConsumer.newInstance] (pass Context from LatinIME)
  * - [onGestureCompleted] → runs ONNX inference on a background thread
- * - [onImeSuggestionsProcessed] → substitutes neural results for HeliBoard's suggestions
- * - [shutdown] should be called in LatinIME.onFinishInputView / onDestroy
+ * - [getNeuralSuggestions] → call from LatinIME.onImeSuggestionsProcessed()
+ * - [shutdown] cancels any in-flight prediction for this consumer instance
+ * - [shutdownAll] shuts down the shared engine; call from LatinIME.onDestroy()
  */
 class NeuralGestureConsumer private constructor(
     private val swipeEngine: SwipeTypingEngine,
@@ -48,53 +50,51 @@ class NeuralGestureConsumer private constructor(
         private const val TAG = "NeuralGestureConsumer"
 
         /**
-         * Shared inference executor — single thread to serialize predictions and avoid
-         * competing with the UI thread.
+         * Shared inference executor — single thread serialises predictions and avoids
+         * competing with the UI thread. Daemon so it doesn't prevent process exit.
          */
         private val inferenceExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "HeliBoard-NeuralSwipe").apply { isDaemon = true }
         }
 
         /**
-         * Build and initialise the [SwipeTypingEngine] once per process; reuse across
-         * GestureConsumer instances so ONNX models are not reloaded on every key press.
+         * Shared ONNX engine — loaded once per process; reused across GestureConsumer
+         * instances so models are not reloaded on every key press.
          */
-        @Volatile
-        private var sharedEngine: SwipeTypingEngine? = null
+        @Volatile private var sharedEngine: SwipeTypingEngine? = null
 
         /**
-         * Called from [GestureConsumer.newInstance] when swipetyping-lib is on the classpath.
+         * Factory. Call from [GestureConsumer.newInstance], passing the real IME context.
+         *
+         * Example in GestureConsumer.java:
+         *   return NeuralGestureConsumer.create(context, locale, keyboard);
+         *
+         * @param context The IME's service context (e.g. `LatinIME.this` or
+         *   `LatinIME.this.applicationContext`). Must not be a stub or uninitialized
+         *   Application instance — the engine loads ONNX models from this context's assets.
          */
         @JvmStatic
-        fun create(locale: Locale, keyboard: Keyboard): NeuralGestureConsumer {
-            val engine = sharedEngine
-                ?: run {
-                    // Engine requires Context for asset loading. We obtain it from the keyboard's
-                    // KeyboardView context if available, or fall back to the application context.
-                    // In a real integration you would pass `context` from LatinIME directly.
-                    val ctx = keyboard.javaClass.classLoader?.let {
-                        // Context is not directly accessible from Keyboard; HeliBoard integrators
-                        // should pass it explicitly. This placeholder is for illustration.
-                        null
-                    }
-                    // For the MVP, initialization is deferred until the first predict() call.
-                    null
-                }
-            return NeuralGestureConsumer(engine ?: createEngineForKeyboard(keyboard), locale, keyboard)
+        fun create(context: Context, locale: Locale, keyboard: Keyboard): NeuralGestureConsumer {
+            val engine = sharedEngine ?: createEngine(context, keyboard)
+            return NeuralGestureConsumer(engine, locale, keyboard)
         }
 
-        private fun createEngineForKeyboard(keyboard: Keyboard): SwipeTypingEngine {
-            // Shared engine is created lazily from the keyboard geometry. In a real integration,
-            // pass Context from LatinIME.onCreate() and store it here.
-            // This uses a placeholder Context — HeliBoard integrators replace this with
-            // the real IME context (see HeliBoard integration guide in docs/).
-            val placeholderEngine = object : SwipeTypingEngine(
-                // Context passed from LatinIME — replace this reference in real integration
-                android.app.Application(),
-                buildLayoutConfig(keyboard)
-            ) {}
-            inferenceExecutor.submit { placeholderEngine.initialize() }
-            return placeholderEngine.also { sharedEngine = it }
+        private fun createEngine(context: Context, keyboard: Keyboard): SwipeTypingEngine {
+            val layout = buildLayoutConfig(keyboard)
+            val engine = SwipeTypingEngine(context.applicationContext, layout)
+            inferenceExecutor.submit { engine.initialize() }
+            return engine.also { sharedEngine = it }
+        }
+
+        /**
+         * Shuts down the shared engine and the inference executor.
+         * Call from LatinIME.onDestroy() to release ONNX session resources.
+         */
+        @JvmStatic
+        fun shutdownAll() {
+            sharedEngine?.shutdown()
+            sharedEngine = null
+            inferenceExecutor.shutdownNow()
         }
     }
 
@@ -104,11 +104,11 @@ class NeuralGestureConsumer private constructor(
     // ── Prediction state ──────────────────────────────────────────────────
     private var pendingPredictionFuture: Future<*>? = null
 
-    /** Latest neural predictions (words in ranked order). Accessed from UI thread. */
+    /** Latest neural predictions (words in ranked order). Accessed from the UI thread. */
     private val latestPredictions = AtomicReference<List<String>>(emptyList())
 
     // ─────────────────────────────────────────────────────────────────────
-    // GestureConsumer protocol (mirrors GestureConsumer's public API)
+    // GestureConsumer protocol
     // ─────────────────────────────────────────────────────────────────────
 
     fun willConsume(): Boolean = swipeEngine.isReady
@@ -130,8 +130,9 @@ class NeuralGestureConsumer private constructor(
 
     /**
      * Receives all touch points for the completed gesture and kicks off neural inference
-     * on a background thread. Results are available by the time [onImeSuggestionsProcessed]
-     * is called (HeliBoard triggers that after its own JNI library finishes, giving us time).
+     * on a background thread. Results are available by the time [getNeuralSuggestions]
+     * is called (HeliBoard triggers that after its own JNI library finishes, giving
+     * typically 50-200 ms of compute time).
      */
     fun onGestureCompleted(inputPointers: InputPointers) {
         val path = buildSwipePath(inputPointers) ?: return
@@ -154,22 +155,29 @@ class NeuralGestureConsumer private constructor(
     }
 
     /**
-     * Called by LatinIME after it has processed its own gesture suggestions.
-     * We substitute neural results here if they are available.
+     * Returns neural predictions for the most recent gesture, or null if none are ready.
      *
-     * @return The words to inject into HeliBoard's suggestion strip, or null to use HeliBoard's own.
+     * Blocks up to 80 ms waiting for inference to finish. That budget is generous on
+     * modern devices (ONNX inference typically takes 30-80 ms) and is intentionally
+     * kept small to avoid stalling the UI thread.
+     *
+     * Call from LatinIME.onImeSuggestionsProcessed().
      */
     fun getNeuralSuggestions(): List<String>? {
-        // Block briefly if inference is still running (usually < 50 ms)
         try {
-            pendingPredictionFuture?.get(80, java.util.concurrent.TimeUnit.MILLISECONDS)
+            pendingPredictionFuture?.get(80, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
-            // Timeout or cancellation — use whatever we have
+            // Timeout or cancellation — return whatever partial result we have
         }
         val results = latestPredictions.get()
         return if (results.isEmpty()) null else results
     }
 
+    /**
+     * Cancels any in-flight prediction for this consumer instance.
+     * Call this when the current input session ends (LatinIME.onFinishInputView).
+     * To also release the ONNX engine, call [shutdownAll] from onDestroy.
+     */
     fun shutdown() {
         pendingPredictionFuture?.cancel(true)
     }
@@ -212,6 +220,8 @@ private val InputPointers.times: IntArray get() = getTimes()
  *
  * The ONNX model normalizes coordinates to the QWERTY alpha key area.
  * We extract that area from the positions of the 'q' and 'm' keys.
+ * If those keys are absent (non-QWERTY layout), the alpha area is estimated
+ * as the top 75% of the keyboard — predictions may be less accurate in that case.
  */
 private fun buildLayoutConfig(keyboard: Keyboard): KeyboardLayoutConfig {
     val keys = keyboard.sortedKeys
@@ -221,15 +231,16 @@ private fun buildLayoutConfig(keyboard: Keyboard): KeyboardLayoutConfig {
     val keyboardWidth = keyboard.mOccupiedWidth.toFloat()
     val keyboardHeight = keyboard.mOccupiedHeight.toFloat()
 
-    // Derive QWERTY area bounds from 'q' (row 0) and 'm' (row 2)
     val qwertyTop: Float
     val qwertyHeight: Float
     if (qKey != null && mKey != null) {
+        // Row height = distance between 'q' row centre and 'm' row centre
         val rowHeight = (mKey.y - qKey.y).toFloat()
         qwertyTop = qKey.y.toFloat() - rowHeight / 2f
-        qwertyHeight = 3f * rowHeight
+        qwertyHeight = 3f * rowHeight   // Q row + A row + M row
     } else {
-        // Fallback: assume alpha rows occupy the top 3/4 of the keyboard
+        // Fallback for non-QWERTY layouts
+        Log.w("NeuralGestureConsumer", "Could not locate 'q'/'m' keys; using estimated layout bounds")
         qwertyTop = 0f
         qwertyHeight = keyboardHeight * 0.75f
     }
@@ -245,7 +256,5 @@ private fun buildLayoutConfig(keyboard: Keyboard): KeyboardLayoutConfig {
     )
 }
 
-private fun findKeyForChar(keys: List<Key>, char: Char): Key? {
-    val code = char.code
-    return keys.firstOrNull { it.code == code }
-}
+private fun findKeyForChar(keys: List<Key>, char: Char): Key? =
+    keys.firstOrNull { it.code == char.code }
