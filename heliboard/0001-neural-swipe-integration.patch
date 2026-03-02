@@ -1,0 +1,381 @@
+From da21d779c0c384da40f30fa28d2d69e99196c7c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 1 Mar 2026 21:13:39 +0000
+Subject: [PATCH] feat: integrate CleverKeys neural swipe-typing engine
+
+Wire the swipetyping-lib ONNX neural swipe prediction engine into
+HeliBoard's existing gesture infrastructure:
+
+- settings.gradle: include :swipetyping-lib as a local sibling-repo module
+- app/build.gradle.kts: add swipetyping-lib dependency; noCompress onnx
+- GestureConsumer.java: protected constructor; pass Context to newInstance;
+  delegate to NeuralGestureConsumer.create()
+- NeuralGestureConsumer.kt: full implementation extending GestureConsumer;
+  background ONNX inference; getNeuralSuggestedWords() returns SuggestedWords
+- LatinIME.java: pass `this` as Context; inject neural predictions in
+  onTailBatchInputResultShown; shutdown lifecycle calls
+
+https://claude.ai/code/session_01VutadnqaeWbGwhxNuo4kXJ
+---
+ app/build.gradle.kts                          |   8 +
+ .../helium314/keyboard/latin/LatinIME.java    |  15 +-
+ .../touchinputconsumer/GestureConsumer.java   |   6 +-
+ .../NeuralGestureConsumer.kt                  | 226 ++++++++++++++++++
+ settings.gradle                               |   4 +
+ 5 files changed, 256 insertions(+), 3 deletions(-)
+ create mode 100644 app/src/main/java/helium314/keyboard/latin/touchinputconsumer/NeuralGestureConsumer.kt
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 2c979223..1aea25f3 100755
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -112,6 +112,11 @@ android {
+     lint {
+         abortOnError = true
+     }
++
++    androidResources {
++        // Do not compress ONNX model files so they can be memory-mapped at runtime.
++        noCompress += "onnx"
++    }
+ }
+ 
+ dependencies {
+@@ -136,6 +141,9 @@ dependencies {
+     implementation("sh.calvin.reorderable:reorderable:2.4.3") // for easier re-ordering, todo: check 3.0.0
+     implementation("com.github.skydoves:colorpicker-compose:1.1.3") // for user-defined colors
+ 
++    // Neural swipe typing
++    implementation(project(":swipetyping-lib"))
++
+     // test
+     testImplementation(kotlin("test"))
+     testImplementation("junit:junit:4.13.2")
+diff --git a/app/src/main/java/helium314/keyboard/latin/LatinIME.java b/app/src/main/java/helium314/keyboard/latin/LatinIME.java
+index 051371b7..f3cc9869 100644
+--- a/app/src/main/java/helium314/keyboard/latin/LatinIME.java
++++ b/app/src/main/java/helium314/keyboard/latin/LatinIME.java
+@@ -68,6 +68,7 @@ import helium314.keyboard.latin.settings.SettingsValues;
+ import helium314.keyboard.latin.suggestions.SuggestionStripView;
+ import helium314.keyboard.latin.suggestions.SuggestionStripViewAccessor;
+ import helium314.keyboard.latin.touchinputconsumer.GestureConsumer;
++import helium314.keyboard.latin.touchinputconsumer.NeuralGestureConsumer;
+ import helium314.keyboard.latin.utils.ColorUtilKt;
+ import helium314.keyboard.latin.utils.GestureDataGatheringKt;
+ import helium314.keyboard.latin.utils.InlineAutofillUtils;
+@@ -683,6 +684,7 @@ public class LatinIME extends InputMethodService implements
+ 
+     @Override
+     public void onDestroy() {
++        NeuralGestureConsumer.shutdownAll();
+         mClipboardHistoryManager.onDestroy();
+         mDictionaryFacilitator.closeDictionaries();
+         mSettings.onDestroy();
+@@ -783,6 +785,9 @@ public class LatinIME extends InputMethodService implements
+         StatsUtils.onFinishInputView();
+         mHandler.onFinishInputView(finishingInput);
+         mStatsUtilsManager.onFinishInputView();
++        if (mGestureConsumer instanceof NeuralGestureConsumer) {
++            ((NeuralGestureConsumer) mGestureConsumer).shutdown();
++        }
+         mGestureConsumer = GestureConsumer.NULL_GESTURE_CONSUMER;
+     }
+ 
+@@ -879,7 +884,8 @@ public class LatinIME extends InputMethodService implements
+         }
+ 
+         // Update to a gesture consumer with the current editor and IME state.
+-        mGestureConsumer = GestureConsumer.newInstance(editorInfo,
++        mGestureConsumer = GestureConsumer.newInstance(this,
++                editorInfo,
+                 mInputLogic.getPrivateCommandPerformer(),
+                 mRichImm.getCurrentSubtypeLocale(),
+                 switcher.getKeyboard());
+@@ -1441,6 +1447,13 @@ public class LatinIME extends InputMethodService implements
+         mGestureConsumer.onImeSuggestionsProcessed(suggestedWords,
+                 mInputLogic.getComposingStart(), mInputLogic.getComposingLength(),
+                 mDictionaryFacilitator);
++        if (mGestureConsumer instanceof NeuralGestureConsumer) {
++            final SuggestedWords neural =
++                    ((NeuralGestureConsumer) mGestureConsumer).getNeuralSuggestedWords();
++            if (neural != null) {
++                setSuggestions(neural);
++            }
++        }
+     }
+ 
+     // This method must run on the UI Thread.
+diff --git a/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/GestureConsumer.java b/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/GestureConsumer.java
+index ac4d159f..78d7f59c 100644
+--- a/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/GestureConsumer.java
++++ b/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/GestureConsumer.java
+@@ -6,6 +6,7 @@
+ 
+ package helium314.keyboard.latin.touchinputconsumer;
+ 
++import android.content.Context;
+ import android.view.inputmethod.EditorInfo;
+ 
+ import helium314.keyboard.keyboard.Keyboard;
+@@ -28,12 +29,13 @@ public class GestureConsumer {
+             new GestureConsumer();
+ 
+     public static GestureConsumer newInstance(
++            final Context context,
+             final EditorInfo editorInfo, final PrivateCommandPerformer commandPerformer,
+             final Locale locale, final Keyboard keyboard) {
+-        return GestureConsumer.NULL_GESTURE_CONSUMER;
++        return NeuralGestureConsumer.create(context, locale, keyboard);
+     }
+ 
+-    private GestureConsumer() {
++    protected GestureConsumer() {
+     }
+ 
+     public boolean willConsume() {
+diff --git a/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/NeuralGestureConsumer.kt b/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/NeuralGestureConsumer.kt
+new file mode 100644
+index 00000000..ad4e0c9b
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/touchinputconsumer/NeuralGestureConsumer.kt
+@@ -0,0 +1,226 @@
++/*
++ * Copyright (C) 2025 HeliBoard contributors
++ * SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Neural swipe-typing gesture consumer backed by the CleverKeys ONNX engine.
++ */
++
++package helium314.keyboard.latin.touchinputconsumer
++
++import android.content.Context
++import android.graphics.PointF
++import android.util.Log
++import helium314.keyboard.keyboard.Keyboard
++import helium314.keyboard.latin.DictionaryFacilitator
++import helium314.keyboard.latin.SuggestedWords
++import helium314.keyboard.latin.SuggestedWords.SuggestedWordInfo
++import helium314.keyboard.latin.common.InputPointers
++import io.cleverkeys.swipetyping.KeyboardLayoutConfig
++import io.cleverkeys.swipetyping.SwipePath
++import io.cleverkeys.swipetyping.SwipeTypingEngine
++import java.util.Locale
++import java.util.concurrent.Executors
++import java.util.concurrent.Future
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicReference
++
++/**
++ * Neural swipe-typing gesture consumer backed by the CleverKeys ONNX engine.
++ *
++ * Extends [GestureConsumer] so it fits into LatinIME's existing [mGestureConsumer] field
++ * without changing the declared type.
++ *
++ * Lifecycle:
++ * - Created per-editor via [GestureConsumer.newInstance] (which delegates here)
++ * - [onGestureCompleted] dispatches ONNX inference to a background thread
++ * - [getNeuralSuggestedWords] is called by LatinIME in [LatinIME.onTailBatchInputResultShown]
++ * - [shutdown] in [LatinIME.onFinishInputView]; [shutdownAll] in [LatinIME.onDestroy]
++ */
++class NeuralGestureConsumer private constructor(
++    private val swipeEngine: SwipeTypingEngine,
++    keyboard: Keyboard
++) : GestureConsumer() {
++
++    companion object {
++        private const val TAG = "NeuralGestureConsumer"
++
++        /** Single-thread executor — serialises predictions without competing with the UI thread. */
++        private val inferenceExecutor = Executors.newSingleThreadExecutor { r ->
++            Thread(r, "HeliBoard-NeuralSwipe").apply { isDaemon = true }
++        }
++
++        /** Shared ONNX engine — loaded once per process, reused across editor sessions. */
++        @Volatile private var sharedEngine: SwipeTypingEngine? = null
++
++        /**
++         * Called from [GestureConsumer.newInstance].
++         * @param context The IME's service context (LatinIME passes `this`).
++         */
++        @JvmStatic
++        fun create(context: Context, locale: Locale, keyboard: Keyboard): NeuralGestureConsumer {
++            val engine = sharedEngine ?: SwipeTypingEngine(
++                context.applicationContext,
++                buildLayoutConfig(keyboard)
++            ).also { e ->
++                inferenceExecutor.submit { e.initialize() }
++                sharedEngine = e
++            }
++            return NeuralGestureConsumer(engine, keyboard)
++        }
++
++        /**
++         * Shuts down the shared ONNX engine and inference thread.
++         * Call from [LatinIME.onDestroy].
++         */
++        @JvmStatic
++        fun shutdownAll() {
++            sharedEngine?.shutdown()
++            sharedEngine = null
++            inferenceExecutor.shutdownNow()
++        }
++    }
++
++    private var currentLayoutConfig: KeyboardLayoutConfig = buildLayoutConfig(keyboard)
++    private var pendingPredictionFuture: Future<*>? = null
++    private val latestPredictions = AtomicReference<List<String>>(emptyList())
++
++    // ── GestureConsumer overrides ─────────────────────────────────────────
++
++    override fun willConsume(): Boolean = swipeEngine.isReady
++
++    override fun onGestureStarted(locale: Locale, keyboard: Keyboard) {
++        pendingPredictionFuture?.cancel(false)
++        latestPredictions.set(emptyList())
++        currentLayoutConfig = buildLayoutConfig(keyboard)
++        swipeEngine.updateLayoutConfig(currentLayoutConfig)
++    }
++
++    override fun onGestureCanceled() {
++        pendingPredictionFuture?.cancel(false)
++        latestPredictions.set(emptyList())
++    }
++
++    /** Kicks off ONNX inference on the background thread. */
++    override fun onGestureCompleted(inputPointers: InputPointers) {
++        val path = buildSwipePath(inputPointers) ?: return
++        if (!path.isValid()) {
++            Log.d(TAG, "Gesture too short for prediction (${path.coordinates.size} points)")
++            return
++        }
++        pendingPredictionFuture = inferenceExecutor.submit {
++            try {
++                val predictions = swipeEngine.predict(path)
++                if (predictions.hasResults) {
++                    latestPredictions.set(predictions.words)
++                    Log.d(TAG, "Neural predictions: ${predictions.words.take(3)}")
++                }
++            } catch (e: Exception) {
++                Log.e(TAG, "Prediction failed", e)
++            }
++        }
++    }
++
++    override fun onImeSuggestionsProcessed(
++        suggestedWords: SuggestedWords,
++        composingStart: Int,
++        composingLength: Int,
++        dictionaryFacilitator: DictionaryFacilitator
++    ) {
++        // Neural results are fetched by LatinIME via getNeuralSuggestedWords()
++        // immediately after this call in LatinIME.onTailBatchInputResultShown().
++    }
++
++    // ── Public API for LatinIME ───────────────────────────────────────────
++
++    /**
++     * Returns a [SuggestedWords] containing neural predictions, or `null` if none are ready.
++     *
++     * Waits up to 80 ms for the background inference to finish. Call immediately after
++     * [onImeSuggestionsProcessed] in [LatinIME.onTailBatchInputResultShown].
++     */
++    fun getNeuralSuggestedWords(): SuggestedWords? {
++        try {
++            pendingPredictionFuture?.get(80, TimeUnit.MILLISECONDS)
++        } catch (e: Exception) {
++            // Timeout or cancellation — return whatever is available
++        }
++        val words = latestPredictions.get()
++        if (words.isEmpty()) return null
++
++        val infos = ArrayList<SuggestedWordInfo>(words.size)
++        words.forEachIndexed { i, word ->
++            infos.add(SuggestedWordInfo(
++                word, "",
++                SuggestedWordInfo.MAX_SCORE - i,
++                SuggestedWordInfo.KIND_CORRECTION,
++                null,
++                SuggestedWordInfo.NOT_AN_INDEX,
++                SuggestedWordInfo.NOT_A_CONFIDENCE
++            ))
++        }
++        return SuggestedWords(
++            infos, null, infos.first(),
++            false, false, false,
++            SuggestedWords.INPUT_STYLE_TAIL_BATCH,
++            SuggestedWords.NOT_A_SEQUENCE_NUMBER
++        )
++    }
++
++    /**
++     * Cancels the in-flight prediction for this input session.
++     * Call from [LatinIME.onFinishInputView]; for full teardown call [shutdownAll].
++     */
++    fun shutdown() {
++        pendingPredictionFuture?.cancel(true)
++    }
++
++    // ── Helpers ───────────────────────────────────────────────────────────
++
++    private fun buildSwipePath(pointers: InputPointers): SwipePath? {
++        val n = pointers.pointerSize
++        if (n < 2) return null
++        val xs = pointers.xCoordinates
++        val ys = pointers.yCoordinates
++        val ts = pointers.times
++        val pts = ArrayList<PointF>(n)
++        val tsList = ArrayList<Long>(n)
++        for (i in 0 until n) {
++            pts.add(PointF(xs[i].toFloat(), ys[i].toFloat()))
++            tsList.add(ts[i].toLong())
++        }
++        return SwipePath(pts, tsList)
++    }
++}
++
++// ── Keyboard → KeyboardLayoutConfig ──────────────────────────────────────────
++
++private fun buildLayoutConfig(keyboard: Keyboard): KeyboardLayoutConfig {
++    val keys = keyboard.sortedKeys
++    val qKey = keys.firstOrNull { it.code == 'q'.code }
++    val mKey = keys.firstOrNull { it.code == 'm'.code }
++
++    val kbWidth = keyboard.mOccupiedWidth.toFloat()
++    val kbHeight = keyboard.mOccupiedHeight.toFloat()
++
++    val qwertyTop: Float
++    val qwertyHeight: Float
++    if (qKey != null && mKey != null) {
++        val rowHeight = (mKey.y - qKey.y).toFloat()
++        qwertyTop = qKey.y.toFloat() - rowHeight / 2f
++        qwertyHeight = 3f * rowHeight
++    } else {
++        Log.w("NeuralGestureConsumer", "q/m keys not found; using estimated keyboard bounds")
++        qwertyTop = 0f
++        qwertyHeight = kbHeight * 0.75f
++    }
++
++    return KeyboardLayoutConfig(
++        keyboardWidthPx = kbWidth,
++        keyboardHeightPx = kbHeight,
++        marginLeftPx = 0f,
++        marginRightPx = 0f,
++        qwertyAreaTopPx = qwertyTop.coerceAtLeast(0f),
++        qwertyAreaHeightPx = qwertyHeight,
++        touchYOffsetPx = 74f
++    )
++}
+diff --git a/settings.gradle b/settings.gradle
+index 8335aa9f..54721ce3 100755
+--- a/settings.gradle
++++ b/settings.gradle
+@@ -1,2 +1,6 @@
+ include ':app'
+ include ':tools:make-emoji-keys'
++
++// CleverKeys swipetyping-lib — local sibling repo
++include ':swipetyping-lib'
++project(':swipetyping-lib').projectDir = new File('../CleverKeys/swipetyping-lib')
+-- 
+2.43.0
+
