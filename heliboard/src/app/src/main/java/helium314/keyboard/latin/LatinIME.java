@@ -541,6 +541,7 @@ public class LatinIME extends InputMethodService implements
         mDisplayContext = KtxKt.getDisplayContext(this);
         KeyboardSwitcher.init(this);
         super.onCreate();
+        NeuralGestureConsumer.preWarm(this); // begin loading ONNX models before first editor opens
 
         loadSettings();
         mClipboardHistoryManager.onCreate();

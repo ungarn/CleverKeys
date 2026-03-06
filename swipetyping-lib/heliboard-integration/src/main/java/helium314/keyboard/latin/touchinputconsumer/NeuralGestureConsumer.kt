@@ -69,6 +69,28 @@ class NeuralGestureConsumer private constructor(
         }
 
         /**
+         * Pre-warms the shared ONNX engine at keyboard service start, before any editor opens.
+         *
+         * Begins loading ONNX models asynchronously using screen dimensions as a placeholder
+         * layout config. The real layout is applied in [onGestureStarted] when the keyboard
+         * is first shown. Call from [LatinIME.onCreate] so the engine is ready before the
+         * user's first swipe gesture.
+         */
+        @JvmStatic
+        fun preWarm(context: Context) {
+            if (sharedEngine != null) return
+            val dm = context.resources.displayMetrics
+            val placeholder = KeyboardLayoutConfig(
+                keyboardWidthPx = dm.widthPixels.toFloat(),
+                keyboardHeightPx = dm.heightPixels.toFloat() * 0.3f
+            )
+            sharedEngine = SwipeTypingEngine(context.applicationContext, placeholder).also { engine ->
+                inferenceExecutor.submit { engine.initialize() }
+                Log.d(TAG, "Neural engine pre-warming started")
+            }
+        }
+
+        /**
          * Shuts down the shared ONNX engine and inference thread.
          * Call from [LatinIME.onDestroy].
          */
