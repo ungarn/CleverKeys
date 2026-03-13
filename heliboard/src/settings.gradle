@@ -1,0 +1,6 @@
+include ':app'
+include ':tools:make-emoji-keys'
+
+// CleverKeys swipetyping-lib — local sibling repo
+include ':swipetyping-lib'
+project(':swipetyping-lib').projectDir = new File('../CleverKeys/swipetyping-lib')

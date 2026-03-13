@@ -15,3 +15,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "CleverKeys"
+include ':swipetyping-lib'
+include ':heliboard-integration-check'
